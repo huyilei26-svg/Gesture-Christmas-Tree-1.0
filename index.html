@@ -1,0 +1,693 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Gesture Christmas Tree</title>
+    
+    <!-- Styles -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@400;700&family=Lato:wght@300;400&display=swap" rel="stylesheet">
+    
+    <style>
+      body { margin: 0; background-color: #050505; color: white; overflow: hidden; font-family: 'Lato', sans-serif; }
+      h1, h2, h3 { font-family: 'Cinzel', serif; }
+      #root { width: 100vw; height: 100vh; }
+      /* Custom scrollbar hide if needed */
+      ::-webkit-scrollbar { display: none; }
+    </style>
+
+    <!-- Import Map for Modules -->
+    <script type="importmap">
+    {
+      "imports": {
+        "@react-three/fiber": "https://esm.sh/@react-three/fiber@^9.4.2",
+        "react-dom/client": "https://esm.sh/react-dom@^19.2.3/client",
+        "react-dom/": "https://esm.sh/react-dom@^19.2.3/",
+        "@react-three/drei": "https://esm.sh/@react-three/drei@^10.7.7",
+        "react/": "https://esm.sh/react@^19.2.3/",
+        "react": "https://esm.sh/react@^19.2.3",
+        "three": "https://esm.sh/three@^0.182.0",
+        "@mediapipe/camera_utils": "https://esm.sh/@mediapipe/camera_utils@^0.3.1675466862",
+        "@react-three/postprocessing": "https://esm.sh/@react-three/postprocessing@^3.0.4",
+        "@mediapipe/hands": "https://esm.sh/@mediapipe/hands@^0.4.1675469240"
+      }
+    }
+    </script>
+
+    <!-- Babel for in-browser JSX/TS compilation -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <link rel="stylesheet" href="/index.css">
+</head>
+  <body>
+    <div id="root"></div>
+
+    <script type="text/babel" data-type="module" data-presets="react,typescript">
+      import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+      import ReactDOM from 'react-dom/client';
+      import { Canvas, useFrame, useThree } from '@react-three/fiber';
+      import { EffectComposer, Bloom, Vignette } from '@react-three/postprocessing';
+      import { Environment, Stars, Float } from '@react-three/drei';
+      import * as THREE from 'three';
+      import * as mediapipeHands from '@mediapipe/hands';
+      import * as cameraUtils from '@mediapipe/camera_utils';
+
+      // --- TYPES ---
+      
+      const AppState = {
+        TREE: 'TREE',
+        EXPLODED: 'EXPLODED',
+        FOCUS: 'FOCUS'
+      };
+
+      // Interfaces are stripped by Babel, but kept here for clarity of structure if checking manually
+      // interface ParticleData { ... }
+      // interface HandGesture { ... }
+
+      // --- MATH UTILS ---
+
+      const COLORS = {
+        GREEN: new THREE.Color('#2F5A47'),
+        GOLD: new THREE.Color('#FFD700'),
+        RED: new THREE.Color('#C41E3A'),
+        WHITE: new THREE.Color('#FFFFFF')
+      };
+
+      // Generate positions for a spiral cone (Christmas Tree)
+      const generateTreeLayout = (count, photoUrls) => {
+        const particles = [];
+        const height = 18; // Slightly taller
+        const bottomRadius = 7;
+        
+        // Golden Angle in radians (approx 137.5 degrees)
+        const goldenAngle = Math.PI * (3 - Math.sqrt(5)); 
+
+        for (let i = 0; i < count; i++) {
+          const isPhoto = i < photoUrls.length;
+          const y = (i / count) * height; // 0 to height
+          const inverseY = 1 - (y / height); // 1 at bottom, 0 at top
+          
+          // Use Golden Angle for even distribution regardless of count
+          const angle = i * goldenAngle; 
+          
+          const radius = bottomRadius * inverseY + (Math.random() * 0.5);
+          
+          const x = Math.cos(angle) * radius;
+          const z = Math.sin(angle) * radius;
+
+          // Tree Position (Home)
+          const treePos = new THREE.Vector3(x, y - height / 2, z);
+          
+          // Exploded Position (Random Sphere)
+          const explodeRadius = 25;
+          const theta = Math.random() * Math.PI * 2;
+          const phi = Math.acos((Math.random() * 2) - 1);
+          const exX = explodeRadius * Math.sin(phi) * Math.cos(theta);
+          const exY = explodeRadius * Math.sin(phi) * Math.sin(theta);
+          const exZ = explodeRadius * Math.cos(phi);
+          const explodedPos = new THREE.Vector3(exX, exY, exZ);
+
+          // Color & Type
+          let type = 'SPHERE';
+          let color = COLORS.GREEN;
+          
+          if (isPhoto) {
+            type = 'PHOTO';
+            color = COLORS.WHITE;
+          } else {
+            const rand = Math.random();
+            if (rand > 0.9) {
+              type = 'CUBE';
+              color = COLORS.GOLD;
+            } else if (rand > 0.7) {
+              color = COLORS.RED;
+            } else if (rand > 0.6) {
+              color = COLORS.GOLD;
+            }
+          }
+
+          particles.push({
+            id: i,
+            position: explodedPos.clone(),
+            targetPosition: treePos.clone(),
+            treePosition: treePos,
+            explodedPosition: explodedPos,
+            rotation: new THREE.Euler(Math.random() * Math.PI, Math.random() * Math.PI, 0),
+            scale: isPhoto ? 1.5 : Math.random() * 0.3 + 0.1,
+            color: color,
+            type: type,
+            textureUrl: isPhoto ? photoUrls[i] : undefined
+          });
+        }
+        return particles;
+      };
+
+      // --- HAND MANAGER COMPONENT ---
+
+      const HandManager = ({ onGestureUpdate }) => {
+        const videoRef = useRef(null);
+        const onGestureUpdateRef = useRef(onGestureUpdate);
+
+        useEffect(() => {
+          onGestureUpdateRef.current = onGestureUpdate;
+        }, [onGestureUpdate]);
+        
+        useEffect(() => {
+          if (!videoRef.current) return;
+
+          const mpHands = mediapipeHands;
+          const mpCamera = cameraUtils;
+
+          const Hands = mpHands.Hands || mpHands.default?.Hands;
+          const Camera = mpCamera.Camera || mpCamera.default?.Camera;
+
+          if (!Hands || !Camera) {
+            console.error("Failed to load MediaPipe modules.");
+            return;
+          }
+
+          const hands = new Hands({
+            locateFile: (file) => {
+              return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+            },
+          });
+
+          hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7,
+          });
+
+          hands.onResults((results) => {
+            let gestureData;
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+              const landmarks = results.multiHandLandmarks[0];
+
+              // 1. Detect Open Palm vs Fist
+              const wrist = landmarks[0];
+              const tips = [8, 12, 16, 20];
+              let avgDist = 0;
+              
+              tips.forEach((idx) => {
+                const dx = landmarks[idx].x - wrist.x;
+                const dy = landmarks[idx].y - wrist.y;
+                avgDist += Math.sqrt(dx*dx + dy*dy);
+              });
+              avgDist /= tips.length;
+
+              const isFist = avgDist < 0.25; 
+              const isOpenPalm = avgDist > 0.4;
+
+              // 2. Detect Pinch
+              const thumbTip = landmarks[4];
+              const indexTip = landmarks[8];
+              const pinchDist = Math.sqrt(
+                Math.pow(thumbTip.x - indexTip.x, 2) + 
+                Math.pow(thumbTip.y - indexTip.y, 2)
+              );
+              const isPinching = pinchDist < 0.05;
+
+              // 3. Hand Position
+              const handPos = { x: 1 - landmarks[9].x, y: landmarks[9].y }; 
+
+              gestureData = {
+                isFist,
+                isOpenPalm,
+                isPinching,
+                handPosition: handPos,
+                rotation: landmarks[0].x
+              };
+            } else {
+              gestureData = {
+                isFist: false,
+                isOpenPalm: false,
+                isPinching: false,
+                handPosition: { x: 0.5, y: 0.5 },
+                rotation: 0
+              };
+            }
+
+            if (onGestureUpdateRef.current) {
+              onGestureUpdateRef.current(gestureData);
+            }
+          });
+
+          const camera = new Camera(videoRef.current, {
+            onFrame: async () => {
+              if (videoRef.current) {
+                 try {
+                    await hands.send({ image: videoRef.current });
+                 } catch (e) {
+                    // Ignore frames sent during cleanup
+                 }
+              }
+            },
+            width: 640,
+            height: 480,
+          });
+
+          camera.start();
+
+          return () => {
+              try {
+                 if (camera.stop) camera.stop();
+              } catch (e) { console.warn(e); }
+              
+              try {
+                 if (hands.close) hands.close();
+              } catch (e) { console.warn(e); }
+          };
+        }, []); 
+
+        return (
+          <video
+            ref={videoRef}
+            className="hidden"
+            playsInline
+          />
+        );
+      };
+
+      // --- CHRISTMAS SCENE COMPONENT ---
+
+      // Reusable component for a specific shape group
+      const ParticleGroup = ({ data, appState, gesture, geometry }) => {
+        const meshRef = useRef(null);
+        
+        // Dummy object for calculating matrices
+        const dummy = useMemo(() => new THREE.Object3D(), []);
+        // Use refs for animation smoothing
+        const currentPositions = useRef(data.map(p => p.position.clone()));
+
+        useFrame((state, delta) => {
+          if (!meshRef.current) return;
+
+          let i = 0;
+          for (const particle of data) {
+            let target;
+            let scale = particle.scale;
+
+            // Logic State Machine
+            if (appState === AppState.TREE) {
+              target = particle.treePosition;
+            } else if (appState === AppState.EXPLODED) {
+              target = particle.explodedPosition;
+              
+              // Gentle float noise
+              target = target.clone().add(new THREE.Vector3(
+                 Math.sin(state.clock.elapsedTime + particle.id) * 0.5,
+                 Math.cos(state.clock.elapsedTime * 0.8 + particle.id) * 0.5,
+                 0
+              ));
+            } else { // FOCUS
+              target = particle.explodedPosition.clone().multiplyScalar(1.5); 
+            }
+
+            // Interpolate Position
+            currentPositions.current[i].lerp(target, delta * 3);
+
+            // Apply to Dummy
+            dummy.position.copy(currentPositions.current[i]);
+            
+            // Rotate objects
+            dummy.rotation.x += delta * 0.2;
+            dummy.rotation.y += delta * 0.1;
+            
+            dummy.scale.setScalar(scale);
+            dummy.updateMatrix();
+
+            meshRef.current.setMatrixAt(i, dummy.matrix);
+            meshRef.current.setColorAt(i, particle.color);
+            
+            i++;
+          }
+          meshRef.current.instanceMatrix.needsUpdate = true;
+          if (meshRef.current.instanceColor) meshRef.current.instanceColor.needsUpdate = true;
+        });
+
+        return (
+          <instancedMesh
+            ref={meshRef}
+            args={[undefined, undefined, data.length]}
+          >
+            {geometry}
+            <meshStandardMaterial 
+              toneMapped={false}
+              roughness={0.3}
+              metalness={0.6}
+              envMapIntensity={1}
+            />
+          </instancedMesh>
+        );
+      };
+
+      // Separate component for Photos
+      const PhotoCloud = ({ particles, appState, gesture }) => {
+          if (particles.length === 0) return null;
+
+          return (
+              <group>
+                  {particles.map((p, index) => (
+                      <SinglePhoto key={`photo-${p.id}-${index}`} particle={p} appState={appState} gesture={gesture} />
+                  ))}
+              </group>
+          );
+      };
+
+      const SinglePhoto = ({ particle, appState }) => {
+          const meshRef = useRef(null);
+          
+          const texture = useMemo(() => {
+              if (!particle.textureUrl) return null;
+              const tex = new THREE.TextureLoader().load(particle.textureUrl);
+              tex.colorSpace = THREE.SRGBColorSpace; 
+              return tex;
+          }, [particle.textureUrl]);
+
+          useFrame((state, delta) => {
+              if (!meshRef.current) return;
+
+              let target = particle.treePosition;
+              let scale = 1.5;
+              
+              if (appState === AppState.EXPLODED) {
+                  target = particle.explodedPosition;
+                  target.add(new THREE.Vector3(0, Math.sin(state.clock.elapsedTime + particle.id) * 0.5, 0));
+              } else if (appState === AppState.FOCUS) {
+                   const isFocusTarget = (particle.id % 5 === 0); 
+                   
+                   if (isFocusTarget) {
+                       target = new THREE.Vector3(0, 0, 15);
+                       scale = 6; 
+                       meshRef.current.lookAt(state.camera.position);
+                   } else {
+                       target = particle.explodedPosition.clone().multiplyScalar(1.5);
+                       scale = 1.0; 
+                   }
+              }
+
+              meshRef.current.position.lerp(target, delta * 3);
+              meshRef.current.scale.lerp(new THREE.Vector3(scale, scale, scale), delta * 2);
+              
+              if (appState === AppState.FOCUS) {
+                   const isFocusTarget = (particle.id % 5 === 0);
+                   if (isFocusTarget) {
+                       meshRef.current.lookAt(state.camera.position);
+                   } else {
+                       meshRef.current.lookAt(0, 0, 30);
+                   }
+              } else {
+                   meshRef.current.lookAt(0, 0, 30);
+              }
+          });
+
+          return (
+              <mesh ref={meshRef} position={particle.treePosition}>
+                  <planeGeometry args={[1, 1]} />
+                  {texture ? (
+                       <meshBasicMaterial map={texture} side={THREE.DoubleSide} transparent />
+                  ) : (
+                       <meshBasicMaterial color="#333" side={THREE.DoubleSide} /> 
+                  )}
+                  
+                  {/* Gold Frame - Z position adjusted to -0.05 to prevent Z-fighting */}
+                  <mesh position={[0, 0, -0.05]}>
+                      <boxGeometry args={[1.1, 1.1, 0.05]} />
+                      <meshStandardMaterial color={COLORS.GOLD} metalness={0.9} roughness={0.2} />
+                  </mesh>
+              </mesh>
+          );
+      };
+
+      const CameraController = ({ appState, gesture }) => {
+          const { camera } = useThree();
+          
+          useFrame((state, delta) => {
+              if (appState === AppState.EXPLODED) {
+                 const targetX = (gesture.handPosition.x - 0.5) * 8;
+                 const targetY = (gesture.handPosition.y - 0.5) * 8;
+                 
+                 camera.position.x += (targetX - camera.position.x) * delta * 2;
+                 camera.position.y += (targetY - camera.position.y) * delta * 2;
+                 camera.lookAt(0, 0, 0);
+              } else if (appState === AppState.TREE) {
+                  camera.position.lerp(new THREE.Vector3(0, 0, 25), delta);
+                  camera.lookAt(0, 0, 0);
+              }
+          });
+          return null;
+      }
+
+      const ChristmasScene = ({ appState, gesture, photos }) => {
+        const ornamentCount = 400;
+        const ornaments = useMemo(() => generateTreeLayout(ornamentCount, []), []);
+
+        const sphereOrnaments = useMemo(() => ornaments.filter(p => p.type === 'SPHERE'), [ornaments]);
+        const cubeOrnaments = useMemo(() => ornaments.filter(p => p.type === 'CUBE'), [ornaments]);
+        
+        const photoParticles = useMemo(() => {
+           if (photos.length === 0) return [];
+           const raw = generateTreeLayout(photos.length, photos);
+           return raw.map((p, i) => ({ 
+               ...p, 
+               id: i + 10000,
+               type: 'PHOTO', 
+               scale: 1.5 
+           }));
+        }, [photos]);
+
+        return (
+          <Canvas 
+            camera={{ position: [0, 0, 25], fov: 45 }}
+            gl={{ antialias: false, toneMapping: THREE.ReinhardToneMapping, toneMappingExposure: 1.5 }}
+            dpr={[1, 2]}
+          >
+            <color attach="background" args={['#051015']} />
+            
+            <CameraController appState={appState} gesture={gesture} />
+            
+            <ambientLight intensity={0.5} color="#ffffff" />
+            <directionalLight position={[0, 10, 10]} intensity={1} color="#ffffff" />
+            <pointLight position={[10, 5, 10]} intensity={1} color="#ffd700" />
+            <pointLight position={[-10, -5, 10]} intensity={0.5} color="#ff0000" />
+            
+            <Stars radius={100} depth={50} count={5000} factor={4} saturation={0} fade speed={1} />
+
+            <Float speed={1} rotationIntensity={0.2} floatIntensity={0.2}>
+               <ParticleGroup 
+                  data={sphereOrnaments} 
+                  appState={appState} 
+                  gesture={gesture} 
+                  geometry={<sphereGeometry args={[0.3, 32, 32]} />} 
+               />
+               
+               <ParticleGroup 
+                  data={cubeOrnaments} 
+                  appState={appState} 
+                  gesture={gesture} 
+                  geometry={<boxGeometry args={[0.45, 0.45, 0.45]} />} 
+               />
+               
+               <PhotoCloud particles={photoParticles} appState={appState} gesture={gesture} />
+            </Float>
+
+            <EffectComposer disableNormalPass>
+              <Bloom luminanceThreshold={0.8} mipmapBlur intensity={1.2} radius={0.5} />
+              <Vignette eskil={false} offset={0.1} darkness={1.1} />
+            </EffectComposer>
+            
+            <Environment preset="city" />
+          </Canvas>
+        );
+      };
+
+      // --- APP COMPONENT ---
+
+      const DEFAULT_PHOTOS = [
+        'https://picsum.photos/400/400?random=1',
+        'https://picsum.photos/400/400?random=2',
+        'https://picsum.photos/400/400?random=3',
+        'https://picsum.photos/400/400?random=4',
+        'https://picsum.photos/400/400?random=5',
+        'https://picsum.photos/400/400?random=6',
+      ];
+
+      const App = () => {
+        const [appState, setAppState] = useState(AppState.TREE);
+        const [photos, setPhotos] = useState(DEFAULT_PHOTOS);
+        const [hasCustomPhotos, setHasCustomPhotos] = useState(false);
+        const [gesture, setGesture] = useState({
+          isFist: false,
+          isOpenPalm: false,
+          isPinching: false,
+          handPosition: { x: 0.5, y: 0.5 },
+          rotation: 0
+        });
+
+        const [permissionGranted, setPermissionGranted] = useState(false);
+
+        const handleGestureUpdate = useCallback((newGesture) => {
+          setGesture(newGesture);
+
+          if (newGesture.isFist) {
+            setAppState(AppState.TREE);
+          } else if (newGesture.isOpenPalm) {
+            if (appState !== AppState.EXPLODED && appState !== AppState.FOCUS) {
+               setAppState(AppState.EXPLODED);
+            }
+            if (appState === AppState.FOCUS) {
+                setAppState(AppState.EXPLODED);
+            }
+          } else if (newGesture.isPinching) {
+            if (appState === AppState.EXPLODED) {
+                setAppState(AppState.FOCUS);
+            }
+          }
+        }, [appState]);
+
+        const handlePhotoUpload = (event) => {
+          if (event.target.files && event.target.files.length > 0) {
+            const newPhotos = [];
+            Array.from(event.target.files).forEach(file => {
+              newPhotos.push(URL.createObjectURL(file));
+            });
+            
+            setPhotos(prev => {
+                if (!hasCustomPhotos) {
+                    return newPhotos;
+                }
+                return [...prev, ...newPhotos];
+            });
+            setHasCustomPhotos(true);
+          }
+        };
+
+        const startExperience = () => {
+            setPermissionGranted(true);
+        };
+
+        return (
+          <div className="relative w-full h-full bg-black overflow-hidden">
+            
+            {/* 3D Scene Layer */}
+            {permissionGranted && (
+                <div className="absolute inset-0 z-0">
+                  <ChristmasScene appState={appState} gesture={gesture} photos={photos} />
+                </div>
+            )}
+
+            {/* Logic Layer */}
+            {permissionGranted && <HandManager onGestureUpdate={handleGestureUpdate} />}
+
+            {/* UI Layer */}
+            <div className="absolute inset-0 z-10 pointer-events-none flex flex-col justify-between p-6">
+              
+              {/* Header */}
+              <div className="flex justify-between items-start">
+                <div>
+                  <h1 className="text-3xl md:text-5xl font-bold text-transparent bg-clip-text bg-gradient-to-r from-yellow-300 via-yellow-100 to-yellow-500 drop-shadow-lg filter font-serif">
+                    Merry Christmas
+                  </h1>
+                  <p className="text-yellow-100/80 mt-1 font-light tracking-widest text-xs md:text-sm uppercase">
+                    Gesture Controlled Experience
+                  </p>
+                </div>
+
+                <div className="pointer-events-auto flex flex-col items-end gap-2">
+                   <label className="cursor-pointer bg-red-900/90 hover:bg-red-700 text-white px-4 py-2 rounded-lg border border-red-500/50 transition-all backdrop-blur-sm text-sm font-bold flex items-center gap-2 shadow-[0_0_15px_rgba(200,30,58,0.4)] group">
+                      <span className="text-xl group-hover:rotate-12 transition-transform">🎁</span>
+                      <span>Add Photos</span>
+                      <input type="file" multiple accept="image/*" className="hidden" onChange={handlePhotoUpload} />
+                   </label>
+                   
+                   {/* Hint for customization */}
+                   {permissionGranted && !hasCustomPhotos && (
+                       <div className="bg-black/60 border border-yellow-500/30 text-yellow-100 text-xs p-2 rounded max-w-[150px] text-right animate-pulse">
+                          Tap above to hang your own memories!
+                       </div>
+                   )}
+                </div>
+              </div>
+
+              {/* Start Screen / Instructions */}
+              {!permissionGranted ? (
+                  <div className="absolute inset-0 flex items-center justify-center bg-black/80 backdrop-blur-md pointer-events-auto z-50 p-4">
+                      <div className="text-center max-w-xl w-full p-8 md:p-12 border border-yellow-500/30 rounded-3xl bg-gradient-to-b from-gray-900 to-black shadow-[0_0_60px_rgba(255,215,0,0.15)] relative overflow-hidden">
+                          <div className="absolute top-0 left-1/2 -translate-x-1/2 w-2/3 h-1 bg-yellow-500 shadow-[0_0_40px_rgba(255,215,0,0.8)]"></div>
+
+                          <h2 className="text-4xl text-yellow-400 mb-4 font-serif tracking-wide">Holiday Magic</h2>
+                          <p className="text-gray-300 mb-8 leading-relaxed text-lg">
+                              A 3D Christmas Tree powered by your hands.<br/>
+                              <span className="text-sm opacity-60">Enable camera to explore.</span>
+                          </p>
+                          
+                          <div className="flex flex-col sm:flex-row gap-4 justify-center items-center">
+                              <button 
+                                  onClick={startExperience}
+                                  className="w-full sm:w-auto bg-gradient-to-r from-yellow-600 to-yellow-400 text-black font-bold py-3 px-8 rounded-xl hover:scale-105 transition-transform shadow-[0_0_20px_rgba(255,215,0,0.5)] active:scale-95"
+                              >
+                                  Start Experience
+                              </button>
+                              
+                              <div className="text-gray-500 text-sm font-serif italic">- or -</div>
+
+                              <label className="w-full sm:w-auto cursor-pointer bg-white/5 hover:bg-white/10 text-yellow-100 border border-white/10 py-3 px-8 rounded-xl transition-all flex items-center justify-center gap-2 group">
+                                  <span className="group-hover:scale-110 transition-transform">📷</span>
+                                  <span>Upload & Start</span>
+                                  <input 
+                                      type="file" 
+                                      multiple 
+                                      accept="image/*" 
+                                      className="hidden" 
+                                      onChange={(e) => {
+                                          handlePhotoUpload(e);
+                                          startExperience();
+                                      }} 
+                                  />
+                              </label>
+                          </div>
+                      </div>
+                  </div>
+              ) : (
+                  /* Controls Overlay */
+                  <div className="mb-4">
+                      <div className="flex gap-4 md:gap-8 justify-center items-end text-xs md:text-sm text-yellow-100/60 font-mono">
+                          <div className={`flex flex-col items-center gap-2 transition-all duration-500 ${gesture.isFist ? 'opacity-100 text-yellow-300 scale-110' : 'opacity-40'}`}>
+                              <div className="w-12 h-12 border border-current rounded-full flex items-center justify-center bg-white/5 text-xl">✊</div>
+                              <span>ASSEMBLE</span>
+                          </div>
+                          <div className={`flex flex-col items-center gap-2 transition-all duration-500 ${gesture.isOpenPalm ? 'opacity-100 text-yellow-300 scale-110' : 'opacity-40'}`}>
+                              <div className="w-12 h-12 border border-current rounded-full flex items-center justify-center bg-white/5 text-xl">🖐</div>
+                              <span>EXPLODE</span>
+                          </div>
+                          <div className={`flex flex-col items-center gap-2 transition-all duration-500 ${gesture.isPinching ? 'opacity-100 text-yellow-300 scale-110' : 'opacity-40'}`}>
+                              <div className="w-12 h-12 border border-current rounded-full flex items-center justify-center bg-white/5 text-xl">👌</div>
+                              <span>FOCUS</span>
+                          </div>
+                           <div className={`flex flex-col items-center gap-2 transition-all duration-500 ${appState === AppState.EXPLODED ? 'opacity-100 text-yellow-300 scale-110' : 'opacity-40'}`}>
+                              <div className="w-12 h-12 border border-current rounded-full flex items-center justify-center bg-white/5 text-xl">↔</div>
+                              <span>MOVE</span>
+                          </div>
+                      </div>
+                  </div>
+              )}
+            </div>
+          </div>
+        );
+      };
+
+      const rootElement = document.getElementById('root');
+      const root = ReactDOM.createRoot(rootElement);
+      root.render(
+        <React.StrictMode>
+          <App />
+        </React.StrictMode>
+      );
+    </script>
+  <script type="module" src="/index.tsx"></script>
+</body>
+</html>
